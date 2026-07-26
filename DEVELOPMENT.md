@@ -171,18 +171,27 @@ DEVELOPMENT.md # 本文档
 - 气泡显示回复，短句无 markdown；忙碌时消息入队合并
 - 连续对话上下文连贯（deque 5 条）
 
-### M3a — 视觉：静默抓帧
-**交付物**：独立示例（或 feature 开关）把当前屏幕抓成 PNG 落盘。
-**实现要点（portal 侧用 ashpd，流程语义照抄 Python `pw_capture.py`）**：
-- `ScreenCast::create_session` → `select_sources`（types=显示器、multiple=false、
-  persist_mode=2、带 restore_token）→ `start` → `open_pipe_wire_remote`
-- restore_token 存工作目录 `pw_restore_token`；授权 watchdog 120s；抓帧等待有界（3s）
-- pipewire-rs 拉流：平时 PAUSED 省电，抓帧时 PLAYING 拉一帧（先丢残留旧帧）再暂停；
-  spa/pod 格式协商接受 BGRx/BGRA，手动转 RGB（Python 版靠 GStreamer videoconvert 做掉了）
-- 失败回退：子进程 `gnome-screenshot -f <tmp>`（与 Python 版一致，有闪光但保证可用）
-**验收标准**：
-- 首次弹一次授权框，之后永久静默（restore_token 持久化）
-- 抓帧全链路无闪光、无弹窗；抓帧 < 0.5s；空闲 CPU ≈ 0；落盘 PNG 内容正确
+### M3a — 视觉：静默抓帧 ✅（2026-07-26 完成）
+**交付物**：`cargo run -- --shot <path.png>` 把当前屏幕抓成 PNG 落盘。
+**实现要点（已验证，勿回退）**：
+- portal 侧用 ashpd 0.13（`features = ["screencast"]`）：
+  `create_session(Default::default())` → `select_sources`（SourceType::Monitor、
+  multiple=false、persist_mode=ExplicitlyRevoked、set_restore_token）→
+  `start(...).await?.response()?` → `open_pipe_wire_remote`
+- ashpd 注意：`CreateSessionOptions` 不公开，用 `Default::default()` 让类型推断；
+  `Request::response()` 是同步方法（外层 await 已等过 Response 信号）
+- restore_token 存 `pw_restore_token`（**跨应用可复用**：host 应用 app-id 为空，
+  直接复制 Python 版的 token 即免授权）；授权 watchdog 120s
+- pipewire 0.10：spa 用 `pw::spa` 重导出（不要单独依赖 libspa 防版本错位）；
+  每次抓帧新建 stream 拉一帧即退，空闲零开销；`connect_fd_rc` 会拿走 fd 所有权，
+  常驻 fd 用 `OwnedFd::try_clone()` 再传
+- 像素转换：协商 BGRx/BGRA/RGBx/RGBA/RGB/BGR，手动转 RGB，注意 chunk 的
+  offset/stride（行对齐填充）；GNOME 实际给 BGRx
+- 失败回退：子进程 `gnome-screenshot -f <tmp>`（授权被拒/超时/非 Wayland 时）
+**验收结果**：
+- 零弹窗（复用 Python 版 token）；无闪光、无弹窗 ✅
+- 含进程启动+建会话全链路 1.2s（M3b 常驻会话后纯抓帧 < 0.5s）；空闲 CPU = 0 ✅
+- 落盘 PNG 2880x1800 内容正确（BGRx→RGB 转换正确）✅
 
 ### M3b — 视觉：接入对话
 **交付物**：说"看看我的屏幕"→ 气泡描述屏幕内容。

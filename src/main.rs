@@ -1,6 +1,7 @@
 mod brain;
 mod listen;
 mod ui;
+mod vision;
 
 fn main() -> eframe::Result<()> {
     // M1 验证入口：cargo run -- --listen 直接跑听觉，终端打印转写
@@ -28,6 +29,16 @@ fn main() -> eframe::Result<()> {
                 }
             }
         });
+        return Ok(());
+    }
+    // M3a 验证入口：--shot <path.png> 抓一帧屏幕存 PNG
+    if let Some(pos) = args.iter().position(|a| a == "--shot") {
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "/tmp/df-shot.png".into());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(vision::run_console_shot(std::path::Path::new(&path)));
         return Ok(());
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
