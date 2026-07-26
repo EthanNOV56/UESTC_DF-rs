@@ -49,8 +49,8 @@ Rust 目标：30~50MB 单二进制 + Whisper 模型文件，零额外系统依�
   `should_reply` 判定、`do_response`（含 tool calling 循环）、气泡/动画/输入框。
   egui 与 tokio 的桥接：ui 每帧 poll mpsc（try_recv），LLM 请求在 tokio task 中执行，
   结果经 channel 回传。
-- **brain**：无状态服务模块。config 加载、OpenAI 兼容客户端、上下文（deque，上限 5）、
-  工具定义与分发。
+- **brain**：服务模块。config 加载、OpenAI 兼容客户端、上下文与记忆
+  （pet.db 持久化 + 滚动摘要 + facts，见 M5）、工具定义与分发。
 - **vision**：惰性初始化的截图后端。zbus 走 ScreenCast Portal（persist_mode=2 +
   restore_token 持久化），pipewire 抓帧，管线平时 PAUSED。
 
@@ -201,6 +201,45 @@ DEVELOPMENT.md # 本文档
 - 抓帧未就绪时返回提示文本，不阻塞对话 ✅
 - 发送图片对齐 Python：resize 224x224 → PNG base64 data URL（image_url 消息）
 
+### M5 — 记忆（对齐 Python Phase 5+6）✅（2026-07-26 完成）
+**交付物**：重启后桌宠仍记得用户（滚动摘要 + 事实型长期记忆）。
+**实现要点（照抄 Python `memory.py`/`brain.py`，参数不要重新发明）**：
+- sqlite `pet.db`（工作目录，gitignore；rusqlite bundled 静态链接），四表：messages
+  (turn_id, msg_json, summarized)、summaries(单行滚动摘要)、facts、meta(抽取游标)；
+  base64 图片落库前替换为 `[image omitted]`
+- 上下文不再用 deque(5)：内存 context = 未压缩消息，与 db 一一对应；
+  未压缩轮次 > 30 时把最老轮次（保留最近 10 轮）经 LLM 并入 200 字滚动摘要
+- 背景谈话（should_reply=false）只记不答：以 `[背景谈话，无需回应]` 标注入库，
+  参与后续压缩与事实抽取
+- 事实抽取：每次回复后批量处理自上次以来的轮次（上限 20），LLM 输出
+  `{"operations": [{op: add/update/delete, id?, content}]}`，解析失败兜底空列表；
+  拿到响应即推进游标（坏输出丢弃本批不重试）；facts > 50 时 LLM 合并压缩到 30
+- 请求组装顺序：system 人设 → system facts（有则）→ system 摘要（有则）→ context
+- 压缩/抽取都在回复展示之后做（UiEvent::Reply 先发，Done 最后解除忙碌），
+  自身吞异常，绝不影响对话
+- SPRITE 走 config.toml（运行时从路径加载，缺省回退内嵌 nuonuo.gif）
+
+**踩坑记录（勿再犯）**：
+1. **assistant 消息落库只存 role/content/tool_calls**：API 返回的 reasoning_content
+   一并入上下文会浪费 token 且可能 400（对齐 Python 的字段白名单）
+2. **rusqlite Connection 不 Sync**：Brain 要跨 tokio task（Arc<Mutex>）共享，
+   Connection 需包 std Mutex；且 std Mutex 不可重入——guard 存活期间不得再调
+   另一个加锁方法（turns_to_summarize 曾因此死锁，先 drop(stmt)+drop(conn)）
+3. **`str::parse::<toml::Value>()` 解析的是单个值不是文档**！整份 config.toml
+   必须用 `toml::from_str::<toml::Value>(&text)`，否则静默失败回退缺省
+4. **eframe 默认 accesskit 与 ashpd 冲突**：ashpd 给 zbus 打开 tokio feature 后，
+   accesskit 的 AT-SPI 线程（无 tokio reactor） panic。
+   解法：`eframe = { default-features = false, features = ["default_fonts",
+   "wayland", "wgpu", "x11"] }` 去掉 accesskit（还顺带砍掉 atspi 依赖链）
+5. config.toml 可配项见 config.example.toml（MODEL/WHISPER_MODEL/HF_ENDPOINT/
+   VAD_THRESHOLD/SILENCE_SECS/MAX_RECORD_SECS/PET_WIDTH/BUBBLE_TIMEOUT/
+   MAX_CONTEXT_TURNS/KEEP_RECENT_TURNS/MAX_FACTS/MERGED_FACTS_TARGET）
+
+**验收结果**：
+- 7 个单元测试全过（memory 存取/压缩流转/facts 操作/解析兜底）✅
+- 跨进程实测：说"我叫小明，是电子科技大学的学生"→ 新进程问"我叫什么"答对 ✅
+- pet.db 完整记录轮次，facts 表抽取正确，游标推进 ✅
+
 ### M4 — 打磨与分发
 **交付物**：release 单二进制 + 模型下载器 + 发布页。
 **实现要点（2026-07 已验证）**：
@@ -223,4 +262,4 @@ DEVELOPMENT.md # 本文档
 
 - Windows/macOS 支持（先 Linux Wayland）
 - TTS 语音合成
-- 长期记忆 / 本地知识库
+- 本地知识库 / RAG（长期记忆已由 M5 的摘要 + facts 覆盖）

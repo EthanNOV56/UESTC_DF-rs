@@ -14,15 +14,55 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 const SAMPLE_RATE: u32 = 16000;
 const CHUNK: usize = 512;
 const VAD_CONTEXT: usize = 64; // 16kHz 时 silero v5 要求拼 64 采样点上下文
+// 以下默认值均可被 config.toml 覆盖（VAD_THRESHOLD / SILENCE_SECS / MAX_RECORD_SECS）
 const VAD_THRESHOLD: f32 = 0.5;
 const MAX_SILENCE: usize = 45; // 连续静音块数上限（≈1.5s）
 const MAX_CHUNKS: usize = 470; // 单段录音块数上限（≈15s）
 
 const SILERO_ONNX: &[u8] = include_bytes!("../assets/silero_vad.onnx");
 
-/// whisper 模型路径：`$XDG_CACHE_HOME/uestc-df-rs/models/ggml-small.bin`
-/// （缺省 `~/.cache/...`）。M4 会加自动下载，现在缺失则报错退出。
+/// 听觉参数：config.toml 可覆盖，缺省与 Python 版一致。
+struct ListenParams {
+    vad_threshold: f32,
+    silence_chunks: usize,
+    max_chunks: usize,
+}
+
+fn load_listen_params() -> ListenParams {
+    let mut p = ListenParams {
+        vad_threshold: VAD_THRESHOLD,
+        silence_chunks: MAX_SILENCE,
+        max_chunks: MAX_CHUNKS,
+    };
+    if let Ok(text) = std::fs::read_to_string("config.toml") {
+        if let Ok(v) = toml::from_str::<toml::Value>(&text) {
+            if let Some(t) = v.get("VAD_THRESHOLD").and_then(|x| x.as_float()) {
+                p.vad_threshold = t as f32;
+            }
+            if let Some(s) = v.get("SILENCE_SECS").and_then(|x| x.as_float()) {
+                p.silence_chunks = (s * SAMPLE_RATE as f64 / CHUNK as f64) as usize;
+            }
+            if let Some(s) = v.get("MAX_RECORD_SECS").and_then(|x| x.as_float()) {
+                p.max_chunks = (s * SAMPLE_RATE as f64 / CHUNK as f64) as usize;
+            }
+        }
+    }
+    p
+}
+
+/// config.toml 读取单个字符串键（WHISPER_MODEL / HF_ENDPOINT）。
+fn config_str(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string("config.toml").ok()?;
+    let v = toml::from_str::<toml::Value>(&text).ok()?;
+    v.get(key)?.as_str().map(|s| s.to_string())
+}
+
+/// whisper 模型路径：config.toml 的 WHISPER_MODEL 优先，
+/// 缺省 `$XDG_CACHE_HOME/uestc-df-rs/models/ggml-small.bin`（~/.cache/...）。
 pub fn model_path() -> PathBuf {
+    if let Some(p) = config_str("WHISPER_MODEL") {
+        return PathBuf::from(p);
+    }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("无 HOME")).join(".cache"));
@@ -100,6 +140,7 @@ impl SileroVad {
 // ---------------- 音频采集与分段 ----------------
 
 fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
+    let params = load_listen_params();
     // 采样队列：cpal 回调生产，本循环消费
     let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<f32>>();
     let (_stream, actual_rate) = start_capture(sample_tx);
@@ -159,7 +200,7 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
                 return;
             }
         };
-        if score < VAD_THRESHOLD {
+        if score < params.vad_threshold {
             continue;
         }
         println!("检测到声音，开始录音…");
@@ -168,7 +209,7 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
         let mut voice: Vec<f32> = Vec::with_capacity(CHUNK * 64);
         voice.extend_from_slice(&chunk);
         let mut silence = 0;
-        while silence < MAX_SILENCE && voice.len() / CHUNK < MAX_CHUNKS {
+        while silence < params.silence_chunks && voice.len() / CHUNK < params.max_chunks {
             if !next_chunk(&mut chunk) {
                 return;
             }
@@ -179,7 +220,7 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
                     return;
                 }
             };
-            if score < VAD_THRESHOLD {
+            if score < params.vad_threshold {
                 silence += 1;
             } else {
                 silence = 0;
@@ -303,8 +344,9 @@ fn resample_linear(data: &[f32], ratio: f64) -> Vec<f32> {
 fn download_model(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{Read, Write};
 
-    let endpoint =
-        std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://hf-mirror.com".to_string());
+    let endpoint = config_str("HF_ENDPOINT")
+        .or_else(|| std::env::var("HF_ENDPOINT").ok())
+        .unwrap_or_else(|| "https://hf-mirror.com".to_string());
     let url = format!("{endpoint}/ggerganov/whisper.cpp/resolve/main/ggml-small.bin");
     println!("本地未找到 Whisper 模型，开始下载：{url}");
 

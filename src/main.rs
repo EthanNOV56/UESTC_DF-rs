@@ -1,5 +1,6 @@
 mod brain;
 mod listen;
+mod memory;
 mod ui;
 mod vision;
 
@@ -23,8 +24,13 @@ fn main() -> eframe::Result<()> {
             if judge {
                 println!("should_reply({text:?}) = {}", brain.should_reply(&text).await);
             } else {
-                match brain.chat(vec![brain::pack_text("user", &text)]).await {
-                    Ok(msg) => println!("{}", msg["content"].as_str().unwrap_or("")),
+                match brain.chat_user(&text).await {
+                    Ok(msg) => {
+                        println!("{}", msg["content"].as_str().unwrap_or(""));
+                        // 与 ui.do_response 一致：回复后做记忆压缩与事实抽取
+                        brain.maybe_compress().await;
+                        brain.maybe_extract_facts().await;
+                    }
                     Err(e) => eprintln!("请求失败：{e}"),
                 }
             }

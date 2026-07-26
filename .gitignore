@@ -1,3 +1,4 @@
 /target
 config.toml
 pw_restore_token
+pet.db

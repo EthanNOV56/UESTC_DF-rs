@@ -19,11 +19,11 @@ use serde_json::Value;
 use crate::brain::{self, Brain};
 use crate::vision::{self, Vision};
 
-/// 贴图显示宽度（与 Python 版 scaledToWidth(150) 一致）
+/// 贴图显示宽度（缺省与 Python 版 scaledToWidth(150) 一致，config.toml PET_WIDTH 可覆盖）
 const PET_WIDTH: f32 = 150.0;
 /// 气泡/输入框最大宽度
 const BOX_MAX_WIDTH: f32 = 280.0;
-/// 气泡自动隐藏时长
+/// 气泡自动隐藏时长（config.toml BUBBLE_TIMEOUT 秒数可覆盖）
 const BUBBLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 「听到了，正在想…」气泡的超时（Python: 60s）
 const THINKING_BUBBLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,8 +31,27 @@ const THINKING_BUBBLE_TIMEOUT: Duration = Duration::from_secs(60);
 const ANIM_TICK: Duration = Duration::from_millis(40);
 /// 消息队列上限（Python asyncio.Queue(maxsize=20)）
 const QUEUE_LIMIT: usize = 20;
-/// 桌宠贴图（动图，内嵌保证单二进制；仅用于取尺寸，播放由 gif loader 负责）
+/// 桌宠贴图（缺省内嵌动图；config.toml 的 SPRITE 路径优先，对齐 Python）
 const SPRITE_BYTES: &[u8] = include_bytes!("../assets/nuonuo.gif");
+
+/// 加载贴图字节与格式扩展名：config.toml SPRITE 优先，缺省内嵌 nuonuo.gif。
+fn load_sprite() -> (Vec<u8>, String) {
+    if let Ok(text) = std::fs::read_to_string("config.toml") {
+        if let Ok(v) = toml::from_str::<toml::Value>(&text) {
+            if let Some(path) = v.get("SPRITE").and_then(|s| s.as_str()) {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        println!("使用 config.toml 指定的贴图：{path}");
+                        let ext = path.rsplit('.').next().unwrap_or("gif").to_string();
+                        return (bytes, ext);
+                    }
+                    Err(e) => eprintln!("SPRITE 文件读取失败（{path}）：{e}，回退内置贴图"),
+                }
+            }
+        }
+    }
+    (SPRITE_BYTES.to_vec(), "gif".into())
+}
 
 /// 动画状态（Python: idle / thinking / talking）
 #[derive(PartialEq)]
@@ -44,8 +63,29 @@ enum AnimState {
 
 /// 后台对话任务回传给 UI 的结果
 enum UiEvent {
+    /// 回复就绪：立即上气泡（忙碌未结束，压缩/抽取还在后台跑）
     Reply(String),
+    /// 跳过回复：收起气泡
     Hide,
+    /// 整个处理（含记忆压缩/抽取）结束：解除忙碌自锁
+    Done,
+}
+
+/// config.toml 读取浮点键（PET_WIDTH / BUBBLE_TIMEOUT 等）。
+fn config_f32(key: &str) -> Option<f32> {
+    let text = std::fs::read_to_string("config.toml").ok()?;
+    let v = toml::from_str::<toml::Value>(&text).ok()?;
+    v.get(key)?.as_float().map(|f| f as f32)
+}
+
+fn pet_width() -> f32 {
+    config_f32("PET_WIDTH").unwrap_or(PET_WIDTH)
+}
+
+fn bubble_timeout() -> Duration {
+    config_f32("BUBBLE_TIMEOUT")
+        .map(|s| Duration::from_secs_f32(s.max(1.0)))
+        .unwrap_or(BUBBLE_TIMEOUT)
 }
 
 pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
@@ -68,7 +108,7 @@ pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
             .with_transparent(true)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
             .with_resizable(false)
-            .with_inner_size([PET_WIDTH, 175.0]),
+            .with_inner_size([pet_width(), pet_width() * 1.17]),
         // 桌宠需要自由移动窗口（呼吸动画/拖动），Wayland 不允许客户端定位窗口，
         // 且没有 always-on-top 协议，故强制走 X11（XWayland）。
         event_loop_builder: Some(Box::new(|builder| {
@@ -91,6 +131,8 @@ pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
 
 struct DeskFriendApp {
     pet_size: egui::Vec2,
+    sprite_bytes: egui::load::Bytes,
+    sprite_ext: String,
 
     // 气泡
     bubble_text: String,
@@ -139,17 +181,18 @@ impl DeskFriendApp {
         install_cjk_font(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        // 贴图用动图 nuonuo.gif（egui_extras 的 gif loader 负责按帧播放），
-        // 这里只解码首帧取尺寸用于布局
-        let img = image::load_from_memory(SPRITE_BYTES)
-            .expect("assets/nuonuo.gif 解码失败");
+        // 贴图（gif loader 按帧播放），这里只解码首帧取尺寸用于布局
+        let (sprite, sprite_ext) = load_sprite();
+        let img = image::load_from_memory(&sprite).expect("贴图解码失败");
         let pet_size = egui::vec2(
-            PET_WIDTH,
-            PET_WIDTH * img.height() as f32 / img.width() as f32,
+            pet_width(),
+            pet_width() * img.height() as f32 / img.width() as f32,
         );
 
         Self {
             pet_size,
+            sprite_bytes: egui::load::Bytes::from(sprite),
+            sprite_ext,
             bubble_text: String::new(),
             bubble_until: None,
             input_visible: false,
@@ -241,19 +284,18 @@ impl eframe::App for DeskFriendApp {
             let vision = self.vision.clone();
             let tx = self.resp_tx.clone();
             self.rt.spawn(async move {
-                let evt = process_message(brain, vision, message).await;
-                let _ = tx.send(evt).await;
+                process_message(brain, vision, message, tx).await;
             });
         }
         // 3. 收后台结果
         while let Ok(evt) = self.resp_rx.try_recv() {
-            self.busy = false;
             match evt {
                 UiEvent::Reply(text) => {
                     self.anim_state = AnimState::Talking;
-                    self.show_bubble(text, BUBBLE_TIMEOUT);
+                    self.show_bubble(text, bubble_timeout());
                 }
                 UiEvent::Hide => self.hide_bubble(),
+                UiEvent::Done => self.busy = false,
             }
         }
 
@@ -312,9 +354,12 @@ impl eframe::App for DeskFriendApp {
 
                     // 贴图（动图）：拖动移动窗口，单击唤起/收起输入框
                     let response = ui.add(
-                        egui::Image::new(egui::include_image!("../assets/nuonuo.gif"))
-                            .fit_to_exact_size(self.pet_size)
-                            .sense(egui::Sense::click_and_drag()),
+                        egui::Image::new(egui::ImageSource::Bytes {
+                            uri: format!("bytes://nuonuo.{}", self.sprite_ext).into(),
+                            bytes: self.sprite_bytes.clone(),
+                        })
+                        .fit_to_exact_size(self.pet_size)
+                        .sense(egui::Sense::click_and_drag()),
                     );
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         self.dragging = true;
@@ -345,7 +390,7 @@ impl eframe::App for DeskFriendApp {
         // 避免动画循环读到还未生效的旧 outer_rect 把窗口拽回去
         if !self.positioned {
             if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-                let size = egui::vec2(PET_WIDTH, 175.0);
+                let size = egui::vec2(pet_width(), pet_width() * 1.17);
                 let pos = egui::pos2(monitor.x - size.x - 40.0, monitor.y - size.y - 60.0);
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
                 self.base_pos = Some(pos);
@@ -419,53 +464,68 @@ fn install_cjk_font(ctx: &egui::Context) {
     }
 }
 
-/// 后台对话任务：should_reply → do_response（tool calling 循环），对齐 Python ui.py。
+/// 后台对话任务：should_reply → do_response（tool calling 循环）→ 记忆压缩/抽取，
+/// 对齐 Python ui.py。自己经 tx 发事件：Reply 先上气泡，Done 最后解除忙碌。
 async fn process_message(
     brain: Arc<tokio::sync::Mutex<Brain>>,
     vision: Arc<tokio::sync::Mutex<Vision>>,
     message: String,
-) -> UiEvent {
+    tx: tokio::sync::mpsc::Sender<UiEvent>,
+) {
     println!("正在处理消息：{message}");
     let mut brain = brain.lock().await;
 
     if !brain.should_reply(&message).await {
-        println!("判断不需要回复，跳过这条消息。");
-        return UiEvent::Hide;
+        println!("判断不需要回复，仅记入记忆。");
+        brain.memorize(&message); // 背景谈话只记不答
+        brain.maybe_compress().await; // 跳过回复的消息也要参与压缩
+        let _ = tx.send(UiEvent::Hide).await;
+        let _ = tx.send(UiEvent::Done).await;
+        return;
     }
     println!("判断需要回复，正在处理消息...");
 
-    let mut resp = match brain.chat(vec![brain::pack_text("user", &message)]).await {
-        Ok(m) => m,
+    let result = do_response(&mut brain, &vision, &message).await;
+    match result {
+        Ok(content) => {
+            println!("{content}");
+            // 回复先上气泡，再后台做记忆压缩与事实抽取（失败不影响对话）
+            let _ = tx.send(UiEvent::Reply(content)).await;
+            brain.maybe_compress().await;
+            brain.maybe_extract_facts().await;
+        }
         Err(e) => {
             eprintln!("处理消息时出错了：{e}");
-            return UiEvent::Hide;
+            let _ = tx.send(UiEvent::Hide).await;
         }
-    };
+    }
+    let _ = tx.send(UiEvent::Done).await;
+}
+
+/// do_response：发用户消息 → tool calling 循环 → 最终回复文本。
+async fn do_response(
+    brain: &mut Brain,
+    vision: &Arc<tokio::sync::Mutex<Vision>>,
+    message: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let mut resp = brain.chat_user(message).await?;
 
     // tool calling 循环：模型不再发起工具调用时结束
     while !resp["tool_calls"].as_array().is_none_or(|t| t.is_empty()) {
         let tool_call = resp["tool_calls"][0].clone();
         let name = tool_call["function"]["name"].as_str().unwrap_or("");
         println!("接收到军师指令，准备运行: {name}");
-        let (result, extra_msg) = execute_tool(&vision, name).await;
+        let (result, extra_msg) = execute_tool(vision, name).await;
 
         // tool 消息必须紧跟 assistant 的 tool_calls；截图等附加消息放其后，否则 API 返回 400
         let mut msgs = vec![brain::pack_tool_result(&tool_call, result)];
         if let Some(m) = extra_msg {
             msgs.push(m);
         }
-        resp = match brain.chat(msgs).await {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("处理消息时出错了：{e}");
-                return UiEvent::Hide;
-            }
-        };
+        resp = brain.chat_msgs(msgs).await?;
     }
 
-    let content = resp["content"].as_str().unwrap_or("").to_string();
-    println!("{content}");
-    UiEvent::Reply(content)
+    Ok(resp["content"].as_str().unwrap_or("").to_string())
 }
 
 /// 工具分发（对齐 Python ui.py tool_executer / vision.py look_at_screen）。

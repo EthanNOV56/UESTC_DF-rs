@@ -2,8 +2,34 @@
 API_KEY = "sk-..."
 BASE_URL = "https://api.example.com/v1"
 
-# 可选：自定义系统提示词（人设）。不填则使用内置的糯糯人设。
+# ---- 以下全部可选，不写就用默认值 ----
+
+# 自定义系统提示词（人设）。不填则使用内置的糯糯人设。
 # SYSTEM_PROMPT = "你是糯糯，一只Q版弗洛洛毛绒玩偶形态的桌面AI伙伴……"
 
-# 可选：桌宠贴图路径（相对项目目录或绝对路径），支持静态图与 GIF 动图。
+# 桌宠贴图路径（相对项目目录或绝对路径），支持静态图与 GIF 动图。
 # SPRITE = "assets/nuonuo.png"
+
+# LLM 模型名（默认 gemini-2.5-pro）
+# MODEL = "gemini-2.5-pro"
+
+# whisper 模型路径（默认 ~/.cache/uestc-df-rs/models/ggml-small.bin，缺失自动下载）
+# WHISPER_MODEL = "/path/to/ggml-small.bin"
+# 模型下载镜像（默认 https://hf-mirror.com）
+# HF_ENDPOINT = "https://hf-mirror.com"
+
+# 听觉参数：VAD 语音阈值（默认 0.5）、静音截断秒数（默认 1.5）、单段录音上限秒数（默认 15）
+# VAD_THRESHOLD = 0.5
+# SILENCE_SECS = 1.5
+# MAX_RECORD_SECS = 15.0
+
+# 界面参数：贴图宽度像素（默认 150）、气泡显示秒数（默认 10）
+# PET_WIDTH = 150
+# BUBBLE_TIMEOUT = 10
+
+# 记忆参数：未压缩轮次上限触发摘要（默认 30）、压缩后保留最近轮次（默认 10）、
+# facts 条数上限触发合并（默认 50）、合并目标条数（默认 30）
+# MAX_CONTEXT_TURNS = 30
+# KEEP_RECENT_TURNS = 10
+# MAX_FACTS = 50
+# MERGED_FACTS_TARGET = 30
