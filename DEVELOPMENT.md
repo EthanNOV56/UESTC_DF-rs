@@ -64,21 +64,48 @@ Rust 目标：30~50MB 单二进制 + Whisper 模型文件，零额外系统依�
 6. PipeWire 省电：管线平时 PAUSED，抓帧时 PLAYING 拉一帧再暂停
 7. 消息队列：有界（20），忙碌时入队，消费时合并积压的连续片段
 8. 人设提示词 config 可配（SYSTEM_PROMPT），默认糯糯人设；回复约束短句、无 markdown
-9. Whisper 模型首次下载支持 HF_ENDPOINT 镜像（hf-mirror）+ 禁用 xet
+9. Whisper 模型首次下载支持 HF_ENDPOINT 镜像（hf-mirror）；Rust 下载器直接 HTTP GET ggml 文件，不涉及 hf-hub/xet
 
-### 1.5 技术选型
+### 1.7 已验证平台事实（2026-07，Ubuntu GNOME Wayland + XWayland，M0 实机验证）
+
+**不要再试错以下事项：**
+
+1. **窗口后端必须强制 X11（XWayland）**：原生 Wayland 客户端无法程序化定位窗口
+   （无协议），也没有 always-on-top——桌宠的呼吸动画和拖动都依赖窗口移动。
+   winit 0.30 **忽略** `WINIT_UNIX_BACKEND` 环境变量，必须用
+   `EventLoopBuilderExtX11::with_x11()`（见 `src/ui.rs`）。
+   mutter 对 X11 客户端的程序化移动（`ViewportCommand::OuterPosition`）是**放行的**，已实测。
+2. **eframe 0.35 的 App trait 是 `fn ui(&mut self, ui: &mut Ui, frame: &mut Frame)`**，
+   没有 `update(ctx, frame)`；`Context` 用 `ui.ctx()` 取。
+   透明无边框窗口四件套：`with_transparent(true)` + `with_decorations(false)` +
+   重写 `App::clear_color` 返回 `TRANSPARENT` + `CentralPanel::no_frame()`。
+3. **egui 默认字体不含 CJK**，中文必须启动时从系统加载字体
+   （先试常见路径，`fc-match --format='%{file}' :lang=zh` 兜底，见 `src/ui.rs`）。
+4. **呼吸动画**：每帧（40ms）`OuterPosition(base + 2·sin(phase))`。
+   拖动（`StartDrag`）结束后 `outer_rect` 有 1~2 帧滞后，基准位不能立即回收，
+   用「outer_rect 偏离 基准+偏移 超阈值才采纳」的 recapture 逻辑（见 `src/ui.rs`）。
+5. **单击/拖动区分**：egui 自带判定——`response.clicked()`（约 6px 容差）唤出输入框，
+   `response.drag_started_by(Primary)` 时发 `ViewportCommand::StartDrag` 交给 WM 拖。
+6. **验证截图**：GNOME 不支持 wlr-screencopy（grim/slurp 不可用），用 `gnome-screenshot -f`；
+   查窗口位置用 `DISPLAY=:0 xwininfo -root -children`。
+7. **贴图等资源用 `include_bytes!` 内嵌**，保证单二进制分发。
+8. **置顶不能只在创建时设置**：`with_window_level(AlwaysOnTop)` 在 mutter 上不生效
+   （`_NET_WM_STATE` 为空），其他窗口获焦后本窗口被压下去，表现为"点别处气泡消失"。
+   需在失焦瞬间再发一次 `ViewportCommand::WindowLevel(AlwaysOnTop)`（见 `src/ui.rs`）。
+
+### 1.5 技术选型（已核实，版本为 2026-07 crates.io 最新；锁版本以 Cargo.lock 为准）
 
 | 模块 | Python 版 | Rust 版 | 备注 |
 |------|-----------|---------|------|
-| GUI | PyQt5 + qasync | eframe/egui | 无边框透明置顶、气泡、输入框、动画；备选 slint |
-| 异步 | asyncio | tokio | |
-| LLM | openai SDK | reqwest + serde_json | OpenAI 兼容接口手写 |
-| 配置 | tomllib | toml + serde | config.toml 格式与 Python 版兼容 |
-| 音频采集 | sounddevice | cpal | 直走 ALSA/PipeWire |
-| VAD | onnxruntime | ort | 同一 assets/silero_vad.onnx |
-| ASR | faster-whisper | whisper-rs (whisper.cpp) | small 模型换 ggml 格式 |
-| 截屏 | GStreamer + Portal | zbus + pipewire-rs | X11 支持初期不做 |
-| 图像 | PIL | image | |
+| GUI | PyQt5 + qasync | eframe/egui 0.35 + winit 0.30 | 强制 X11 后端（见 §1.7）；eframe 0.35 不再 re-export winit，需直接依赖 |
+| 异步 | asyncio | tokio 1 | |
+| LLM | openai SDK | reqwest 0.13 + serde_json | `default-features=false, features=["rustls-tls","json"]`，避免 openssl 系统依赖 |
+| 配置 | tomllib | toml 1 + serde | config.toml 格式与 Python 版兼容（API_KEY/BASE_URL/SYSTEM_PROMPT 三字段） |
+| 音频采集 | sounddevice | cpal 0.18 | ALSA 后端。设备不支持 16kHz 时用默认采样率采集再线性重采样到 16k |
+| VAD | onnxruntime | ort 2.0.0-rc.12 | 同一 assets/silero_vad.onnx（从 Python 版复制，MIT）；分发需附带 libonnxruntime.so（见 M4） |
+| ASR | faster-whisper | whisper-rs 0.16 | 静态编译 whisper.cpp，单二进制友好；模型换 ggml-small.bin（HF: ggerganov/whisper.cpp） |
+| 截屏 | GStreamer + Portal | ashpd 0.13 + pipewire 0.10 | ashpd 封装 portal 全流程（persist_mode/restore_token 现成）；pipewire-rs 只负责拉帧；libpipewire 由 Wayland 系统自带 |
+| 图像 | PIL | image 0.25 + base64 0.23 | PNG 编码 → data URL，与 Python 版消息格式一致 |
 
 ### 1.6 目录规划
 
@@ -96,16 +123,25 @@ DEVELOPMENT.md # 本文档
 
 ## 2. 分 Phase 交付物与验收
 
-### M0 — GUI 骨架
+> 每阶段开工前，先用最小代价验证本阶段"最可能卡住的点"（spike），再写主逻辑：
+> M1 是 whisper-rs 编译 + ggml 模型下载，M3 是 PipeWire 抓帧。
+
+### M0 — GUI 骨架 ✅（2026-07-26 完成）
 **交付物**：`cargo run` 可运行的二进制。
 **验收标准**：
-- 无边框、透明背景、置顶窗口，显示糯糯贴图
-- 鼠标可拖动；单击唤出输入框（仅 UI，不接线）；气泡可显示/隐藏
-- 待机呼吸动画可见
-- XWayland 下以上全部正常；窗口启动到显示 < 2s
+- 无边框、透明背景、置顶窗口，显示糯糯贴图 ✅
+- 鼠标可拖动；单击唤出输入框（仅 UI，不接线）；气泡可显示/隐藏 ✅
+- 待机呼吸动画可见（xwininfo 实测窗口 y 坐标随 sin 波动）✅
+- XWayland 下以上全部正常；窗口启动到显示 < 2s ✅
 
 ### M1 — 听觉
 **交付物**：对着麦克风说话，终端打印转写文本。
+**实现要点（照抄 Python `listen.py`，参数不要重新发明）**：
+- VAD：silero_vad.onnx（从 Python 项目 assets/ 复制），块 512 采样点 @16kHz，
+  每块前拼上一块末尾 64 采样点上下文，state shape (2,1,128)，阈值 0.5
+- 录音策略：45 块静音（≈1.5s）截断、470 块（≈15s）上限、触发时 reset VAD、空转写不上报
+- 转写：whisper-rs，ggml-small.bin，language="zh"（whisper.cpp 无 beam_size 参数时用默认 beam）
+- int16 → f32 归一化：`x / 32768.0`
 **验收标准**：
 - cpal 采集 16kHz 单声道；VAD 正确分段（说话触发、1.5s 静音截断、15s 上限）
 - whisper small 中文转写准确率与 Python 版相当（同一句话两边各测一次对比）
@@ -114,21 +150,43 @@ DEVELOPMENT.md # 本文档
 
 ### M2 — 大脑与对话闭环
 **交付物**：说话或输入文字 → 气泡给出糯糯人设回复。
+**实现要点（照抄 Python `brain.py`/`ui.py`）**：
+- 请求体与 Python 版逐字段对齐：`reasoning_split: true`（extra_body）、`tool_choice: "auto"`、
+  模型 gemini-2.5-pro；assistant 消息存上下文时保留 tool_calls
+- 人设提示词、should_reply 判定提示词原文照抄（Python `DEFAULT_SYSTEM_PROMPT`、
+  `should_reply` 内的 system 文本）
 **验收标准**：
 - config.toml 读取 API_KEY/BASE_URL/SYSTEM_PROMPT（与 Python 版配置通用）
 - should_reply：「看看我的屏幕」→ true，无意义碎片 → false
 - 气泡显示回复，短句无 markdown；忙碌时消息入队合并
 - 连续对话上下文连贯（deque 5 条）
 
-### M3 — 视觉
-**交付物**：说"看看我的屏幕"→ 气泡描述屏幕内容。
+### M3a — 视觉：静默抓帧
+**交付物**：独立示例（或 feature 开关）把当前屏幕抓成 PNG 落盘。
+**实现要点（portal 侧用 ashpd，流程语义照抄 Python `pw_capture.py`）**：
+- `ScreenCast::create_session` → `select_sources`（types=显示器、multiple=false、
+  persist_mode=2、带 restore_token）→ `start` → `open_pipe_wire_remote`
+- restore_token 存工作目录 `pw_restore_token`；授权 watchdog 120s；抓帧等待有界（3s）
+- pipewire-rs 拉流：平时 PAUSED 省电，抓帧时 PLAYING 拉一帧（先丢残留旧帧）再暂停；
+  spa/pod 格式协商接受 BGRx/BGRA，手动转 RGB（Python 版靠 GStreamer videoconvert 做掉了）
+- 失败回退：子进程 `gnome-screenshot -f <tmp>`（与 Python 版一致，有闪光但保证可用）
 **验收标准**：
 - 首次弹一次授权框，之后永久静默（restore_token 持久化）
-- 截屏全链路无闪光、无弹窗；抓帧 < 0.5s；空闲 CPU ≈ 0
+- 抓帧全链路无闪光、无弹窗；抓帧 < 0.5s；空闲 CPU ≈ 0；落盘 PNG 内容正确
+
+### M3b — 视觉：接入对话
+**交付物**：说"看看我的屏幕"→ 气泡描述屏幕内容。
+**验收标准**：
 - tool calling 消息序列合法（tool 紧跟 tool_calls，图片消息在其后）
+- 抓帧未就绪（初始化中/等授权）时返回提示文本，不阻塞对话
 
 ### M4 — 打磨与分发
 **交付物**：release 单二进制 + 模型下载器 + 发布页。
+**实现要点**：
+- 模型下载：HTTP GET `{HF_ENDPOINT:-https://hf-mirror.com}/ggerganov/whisper.cpp/resolve/main/ggml-small.bin`，
+  带进度打印，落盘到 `~/.cache/uestc-df-rs/models/`；silero_vad.onnx 直接内嵌进二进制
+- ort 的 libonnxruntime.so 随包附带（或 `load-dynamic` + 运行时从内嵌字节释放到缓存目录加载）
+- 双击彩蛋等对齐 Python 版 ui.py（双击 → 入队「用户用鼠标触碰了你」）
 **验收标准**：
 - 全新 Wayland 机器（无 Rust、无 Python、无额外系统包）：下载 → 运行 → 授权一次 → 完整可用
 - 二进制 < 60MB；冷启动到可对话 < 5s（模型已缓存时）
