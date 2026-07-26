@@ -183,8 +183,8 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
         println!("录音结束（{} 块），正在转写…", voice.len() / CHUNK);
 
         if let Some(text) = transcribe(&mut wstate, &voice) {
-            if tx.blocking_send(text).is_err() {
-                return; // 消费者已退出
+            if tx.try_send(text).is_err() {
+                println!("消息队列已满，丢弃这条消息。");
             }
         }
     }

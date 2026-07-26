@@ -1,3 +1,4 @@
+mod brain;
 mod listen;
 mod ui;
 
@@ -7,5 +8,32 @@ fn main() -> eframe::Result<()> {
         listen::run_console();
         return Ok(());
     }
-    ui::run()
+    // M2 验证入口：--judge "…" 只跑 should_reply；--chat "…" 跑单轮对话
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--judge" || a == "--chat") {
+        let judge = args[pos] == "--judge";
+        let text = args.get(pos + 1).cloned().unwrap_or_default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut brain = brain::Brain::new().expect("Brain 初始化失败（检查 config.toml）");
+            if judge {
+                println!("should_reply({text:?}) = {}", brain.should_reply(&text).await);
+            } else {
+                match brain.chat(vec![brain::pack_text("user", &text)]).await {
+                    Ok(msg) => println!("{}", msg["content"].as_str().unwrap_or("")),
+                    Err(e) => eprintln!("请求失败：{e}"),
+                }
+            }
+        });
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio 运行时创建失败");
+    ui::run(rt)
 }

@@ -99,7 +99,7 @@ Rust 目标：30~50MB 单二进制 + Whisper 模型文件，零额外系统依�
 |------|-----------|---------|------|
 | GUI | PyQt5 + qasync | eframe/egui 0.35 + winit 0.30 | 强制 X11 后端（见 §1.7）；eframe 0.35 不再 re-export winit，需直接依赖 |
 | 异步 | asyncio | tokio 1 | |
-| LLM | openai SDK | reqwest 0.13 + serde_json | `default-features=false, features=["rustls-tls","json"]`，避免 openssl 系统依赖 |
+| LLM | openai SDK | reqwest 0.13 + serde_json | `default-features=false, features=["rustls","webpki-roots","json"]`（0.13 起不再有 rustls-tls feature），避免 openssl 系统依赖 |
 | 配置 | tomllib | toml 1 + serde | config.toml 格式与 Python 版兼容（API_KEY/BASE_URL/SYSTEM_PROMPT 三字段） |
 | 音频采集 | sounddevice | cpal 0.18 | ALSA 后端。设备不支持 16kHz 时用默认采样率采集再线性重采样到 16k |
 | VAD | onnxruntime | ort 2.0.0-rc.12 | 同一 assets/silero_vad.onnx（从 Python 版复制，MIT）；分发需附带 libonnxruntime.so（见 M4） |
