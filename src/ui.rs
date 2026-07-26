@@ -89,9 +89,15 @@ fn bubble_timeout() -> Duration {
 }
 
 pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
-    let brain = Arc::new(tokio::sync::Mutex::new(
-        Brain::new().expect("Brain 初始化失败（检查 config.toml）"),
-    ));
+    // 配置缺失/错误不 panic：降级运行，对话请求给出友好引导（M6）
+    let brain = match Brain::new() {
+        Ok(b) => Some(Arc::new(tokio::sync::Mutex::new(b))),
+        Err(e) => {
+            eprintln!("初始化失败：{e}");
+            eprintln!("提示：请确认运行目录里有 config.toml，并填好 API_KEY 和 BASE_URL");
+            None
+        }
+    };
     let vision = Arc::new(tokio::sync::Mutex::new(Vision::new()));
     // 听觉/输入框 → ui 的消息通道（有界，满则丢弃）
     let (msg_tx, msg_rx) = tokio::sync::mpsc::channel::<String>(QUEUE_LIMIT);
@@ -156,7 +162,7 @@ struct DeskFriendApp {
 
     // 消息调度（见模块文档）
     rt: tokio::runtime::Handle,
-    brain: Arc<tokio::sync::Mutex<Brain>>,
+    brain: Option<Arc<tokio::sync::Mutex<Brain>>>, // None = 配置缺失，降级运行（M6）
     vision: Arc<tokio::sync::Mutex<Vision>>,
     msg_tx: tokio::sync::mpsc::Sender<String>,
     msg_rx: tokio::sync::mpsc::Receiver<String>,
@@ -164,6 +170,7 @@ struct DeskFriendApp {
     resp_rx: tokio::sync::mpsc::Receiver<UiEvent>,
     queue: Vec<String>,
     busy: bool,
+    busy_since: Option<Instant>,
 }
 
 impl DeskFriendApp {
@@ -171,7 +178,7 @@ impl DeskFriendApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         rt: tokio::runtime::Handle,
-        brain: Arc<tokio::sync::Mutex<Brain>>,
+        brain: Option<Arc<tokio::sync::Mutex<Brain>>>,
         vision: Arc<tokio::sync::Mutex<Vision>>,
         msg_tx: tokio::sync::mpsc::Sender<String>,
         msg_rx: tokio::sync::mpsc::Receiver<String>,
@@ -181,9 +188,15 @@ impl DeskFriendApp {
         install_cjk_font(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        // 贴图（gif loader 按帧播放），这里只解码首帧取尺寸用于布局
-        let (sprite, sprite_ext) = load_sprite();
-        let img = image::load_from_memory(&sprite).expect("贴图解码失败");
+        // 贴图（gif loader 按帧播放），这里只解码首帧取尺寸用于布局；
+        // SPRITE 文件损坏时回退内置贴图（M6）
+        let (mut sprite, mut sprite_ext) = load_sprite();
+        let img = image::load_from_memory(&sprite).unwrap_or_else(|_| {
+            eprintln!("贴图文件解码失败，回退内置贴图");
+            sprite = SPRITE_BYTES.to_vec();
+            sprite_ext = "gif".into();
+            image::load_from_memory(&sprite).expect("内置贴图损坏")
+        });
         let pet_size = egui::vec2(
             pet_width(),
             pet_width() * img.height() as f32 / img.width() as f32,
@@ -214,6 +227,7 @@ impl DeskFriendApp {
             resp_rx,
             queue: Vec::new(),
             busy: false,
+            busy_since: None,
         }
     }
 
@@ -280,12 +294,29 @@ impl eframe::App for DeskFriendApp {
                 pending.into_iter().next().unwrap()
             };
             self.busy = true;
-            let brain = self.brain.clone();
+            self.busy_since = Some(Instant::now());
             let vision = self.vision.clone();
             let tx = self.resp_tx.clone();
-            self.rt.spawn(async move {
-                process_message(brain, vision, message, tx).await;
-            });
+            match &self.brain {
+                Some(brain) => {
+                    let brain = brain.clone();
+                    self.rt.spawn(async move {
+                        process_message(brain, vision, message, tx).await;
+                    });
+                }
+                // 配置缺失降级：不请求 API，直接给友好引导（M6）
+                None => {
+                    self.rt.spawn(async move {
+                        let _ = tx
+                            .send(UiEvent::Reply(
+                                "糯糯的大脑还没有配置好哦～请检查运行目录里的 config.toml，填好 API_KEY 和 BASE_URL 后重启我。"
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = tx.send(UiEvent::Done).await;
+                    });
+                }
+            }
         }
         // 3. 收后台结果
         while let Ok(evt) = self.resp_rx.try_recv() {
@@ -295,8 +326,20 @@ impl eframe::App for DeskFriendApp {
                     self.show_bubble(text, bubble_timeout());
                 }
                 UiEvent::Hide => self.hide_bubble(),
-                UiEvent::Done => self.busy = false,
+                UiEvent::Done => {
+                    self.busy = false;
+                    self.busy_since = None;
+                }
             }
+        }
+        // busy 看门狗（M6）：后台任务异常（Done 未达）时兜底复位，避免永久卡死
+        if self.busy
+            && self.busy_since.is_some_and(|t| t.elapsed() > Duration::from_secs(180))
+        {
+            eprintln!("对话任务超时未完成，已复位（请检查网络）");
+            self.busy = false;
+            self.busy_since = None;
+            self.hide_bubble();
         }
 
         // 气泡到时自动隐藏
@@ -496,7 +539,12 @@ async fn process_message(
         }
         Err(e) => {
             eprintln!("处理消息时出错了：{e}");
-            let _ = tx.send(UiEvent::Hide).await;
+            // 失败也给友好反馈，不暴露技术报错（M6）
+            let _ = tx
+                .send(UiEvent::Reply(
+                    "糯糯的大脑好像断线了…检查一下网络和 config.toml 里的 API 配置哦。".into(),
+                ))
+                .await;
         }
     }
     let _ = tx.send(UiEvent::Done).await;

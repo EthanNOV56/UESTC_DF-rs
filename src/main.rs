@@ -20,7 +20,14 @@ fn main() -> eframe::Result<()> {
             .build()
             .unwrap();
         rt.block_on(async {
-            let mut brain = brain::Brain::new().expect("Brain 初始化失败（检查 config.toml）");
+            let mut brain = match brain::Brain::new() {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("初始化失败：{e}");
+                    eprintln!("提示：请确认运行目录里有 config.toml，并填好 API_KEY 和 BASE_URL");
+                    return;
+                }
+            };
             if judge {
                 println!("should_reply({text:?}) = {}", brain.should_reply(&text).await);
             } else {

@@ -392,7 +392,10 @@ pub async fn run_console_shot(path: &Path) {
     let mut vision = Vision::new();
     match grab_screenshot(&mut vision).await {
         Some(img) => {
-            img.save(path).expect("PNG 保存失败");
+            if let Err(e) = img.save(path) {
+                eprintln!("截图保存失败（{}）：{e}", path.display());
+                return;
+            }
             println!("已保存截图：{}（{}x{}）", path.display(), img.width(), img.height());
         }
         None => eprintln!("抓帧失败或后端未就绪"),

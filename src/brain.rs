@@ -95,8 +95,13 @@ impl Brain {
         let summary = memory.get_summary();
         let context = memory.load_unsummarized();
         let turn_id = memory.max_turn_id();
+        // 必须有超时：网络故障只表现为本次回复失败，绝不永久挂起（M6）
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             api_key: config.api_key,
             base_url: config.base_url.trim_end_matches('/').to_string(),
             system_prompt: config

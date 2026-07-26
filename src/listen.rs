@@ -69,12 +69,38 @@ pub fn model_path() -> PathBuf {
     base.join("uestc-df-rs/models/ggml-small.bin")
 }
 
-/// 启动听觉线程，转写文本经 tx 发出（生产者，绝不在此线程做 LLM 调用）。
+/// 启动听觉线程（带监督）：转写文本经 tx 发出（生产者，绝不在此线程做 LLM 调用）。
+/// 线程异常退出（含 panic）时自动重启，指数退避，最多 5 次后放弃（其他功能不受影响）。
 pub fn spawn(tx: tokio::sync::mpsc::Sender<String>) {
     std::thread::Builder::new()
-        .name("listen".into())
-        .spawn(move || audio_loop(tx))
-        .expect("听觉线程启动失败");
+        .name("listen-supervisor".into())
+        .spawn(move || {
+            for retry in 0..=5 {
+                let tx2 = tx.clone();
+                let handle = std::thread::Builder::new()
+                    .name("listen".into())
+                    .spawn(move || audio_loop(tx2));
+                let handle = match handle {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("听觉线程启动失败：{e}");
+                        return;
+                    }
+                };
+                match handle.join() {
+                    Ok(()) => eprintln!("听觉线程已退出"),
+                    Err(_) => eprintln!("听觉线程异常（panic）"),
+                }
+                if retry == 5 {
+                    eprintln!("听觉线程多次失败，不再重启（文字对话等其他功能不受影响）");
+                    return;
+                }
+                let wait = 2u64.pow(retry);
+                println!("{wait}s 后重启听觉线程（第 {} 次）…", retry + 1);
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+            }
+        })
+        .expect("听觉监督线程启动失败");
 }
 
 /// M1 控制台验证：直接打印转写文本。
@@ -143,7 +169,10 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
     let params = load_listen_params();
     // 采样队列：cpal 回调生产，本循环消费
     let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    let (_stream, actual_rate) = start_capture(sample_tx);
+    let Some((_stream, actual_rate)) = start_capture(sample_tx) else {
+        eprintln!("麦克风打不开（没有设备或被占用），听觉不可用，文字对话等其他功能不受影响");
+        return;
+    };
     println!("音频采集已启动（设备采样率 {actual_rate}Hz）");
 
     let mut vad = match SileroVad::new() {
@@ -170,7 +199,13 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
             return;
         }
     };
-    let mut wstate = whisper.create_state().expect("whisper state 创建失败");
+    let mut wstate = match whisper.create_state() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("whisper 初始化失败：{e}");
+            return;
+        }
+    };
     println!("VAD 与 whisper 就绪");
 
     // 把回调送来的不定长采样攒成 512 的块
@@ -281,10 +316,10 @@ fn transcribe(wstate: &mut whisper_rs::WhisperState, audio: &[f32]) -> Option<St
 }
 
 /// 打开默认输入设备。优先 16kHz 单声道 f32；不支持则用设备默认配置，
-/// 回调里线性重采样到 16kHz。返回 (stream, 实际采样率)。
-fn start_capture(tx: std::sync::mpsc::Sender<Vec<f32>>) -> (cpal::Stream, u32) {
+/// 回调里线性重采样到 16kHz。返回 Some((stream, 实际采样率))，失败返回 None（M6 不 panic）。
+fn start_capture(tx: std::sync::mpsc::Sender<Vec<f32>>) -> Option<(cpal::Stream, u32)> {
     let host = cpal::default_host();
-    let device = host.default_input_device().expect("无可用输入设备");
+    let device = host.default_input_device()?;
 
     let config: cpal::StreamConfig = device
         .supported_input_configs()
@@ -295,11 +330,11 @@ fn start_capture(tx: std::sync::mpsc::Sender<Vec<f32>>) -> (cpal::Stream, u32) {
                 && c.max_sample_rate() >= SAMPLE_RATE)
                 .map(|c| c.with_sample_rate(SAMPLE_RATE).config())
         })
-        .unwrap_or_else(|| {
-            let c = device.default_input_config().expect("读取默认输入配置失败");
+        .or_else(|| {
+            let c = device.default_input_config().ok()?;
             println!("设备不支持 16kHz 单声道，用默认配置 {c:?} 再重采样");
-            c.config()
-        });
+            Some(c.config())
+        })?;
     let actual_rate = config.sample_rate;
 
     let ratio = actual_rate as f64 / SAMPLE_RATE as f64;
@@ -316,9 +351,9 @@ fn start_capture(tx: std::sync::mpsc::Sender<Vec<f32>>) -> (cpal::Stream, u32) {
             |e| eprintln!("音频采集错误：{e}"),
             None,
         )
-        .expect("打开输入流失败");
-    stream.play().expect("启动输入流失败");
-    (stream, actual_rate)
+        .ok()?;
+    stream.play().ok()?;
+    Some((stream, actual_rate))
 }
 
 /// 线性插值降采样（仅在设备不支持 16kHz 时用，whisper 对此足够鲁棒）。
