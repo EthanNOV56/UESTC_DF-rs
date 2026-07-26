@@ -7,3 +7,7 @@ edition = "2024"
 eframe = "0.35.0"
 image = "0.25.10"
 winit = "0.30.13"
+cpal = "0.18.1"
+ort = "=2.0.0-rc.12"
+whisper-rs = "0.16.0"
+tokio = { version = "1", features = ["sync", "rt"] }

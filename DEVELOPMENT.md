@@ -142,6 +142,16 @@ DEVELOPMENT.md # 本文档
 - 录音策略：45 块静音（≈1.5s）截断、470 块（≈15s）上限、触发时 reset VAD、空转写不上报
 - 转写：whisper-rs，ggml-small.bin，language="zh"（whisper.cpp 无 beam_size 参数时用默认 beam）
 - int16 → f32 归一化：`x / 32768.0`
+
+**实测调参（2026-07 已验证，勿回退）**：
+- whisper 参数：`no_timestamps=true`（避免时间戳解析失败触发温度回退重解码，
+  同段音频 4.8s→2.7s）、`suppress_blank=true`、`n_threads=8`、`beam_size=5`
+- 幻觉过滤：所有段的 `no_speech_probability > 0.6` 时丢弃转写（faster-whisper 同阈值），
+  否则环境噪音会被幻觉成文本上报
+- 构建依赖：`libasound2-dev`（alsa-sys 用 pkg-config 找 alsa.pc，仅构建机需要）
+- ort：VAD 的 `sr` 输入是 **0-d** int64 tensor（shape 为空 Vec，不是 [1]）
+- whisper-rs 0.16 API：`create_state()`（非 new_state）、`get_segment(i).to_str_lossy()`、
+  `seg.no_speech_probability()`
 **验收标准**：
 - cpal 采集 16kHz 单声道；VAD 正确分段（说话触发、1.5s 静音截断、15s 上限）
 - whisper small 中文转写准确率与 Python 版相当（同一句话两边各测一次对比）

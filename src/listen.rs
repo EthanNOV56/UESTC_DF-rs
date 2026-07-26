@@ -1,0 +1,293 @@
+//! 听觉：cpal 采集 → silero VAD 分段 → whisper 转写（对齐 Python `listen.py`）。
+//!
+//! 独立线程跑完整音频循环，产出文本经 tokio mpsc 发给 ui。
+//! 关键参数照抄 Python 版，不要改：
+//! - 16kHz 单声道，块 512 采样点；VAD 每块前拼上一块末尾 64 采样点上下文
+//! - 语音阈值 0.5；45 块静音（≈1.5s）截断；470 块（≈15s）上限
+//! - 每段录音触发时 reset VAD 状态；空转写不上报
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+const SAMPLE_RATE: u32 = 16000;
+const CHUNK: usize = 512;
+const VAD_CONTEXT: usize = 64; // 16kHz 时 silero v5 要求拼 64 采样点上下文
+const VAD_THRESHOLD: f32 = 0.5;
+const MAX_SILENCE: usize = 45; // 连续静音块数上限（≈1.5s）
+const MAX_CHUNKS: usize = 470; // 单段录音块数上限（≈15s）
+
+const SILERO_ONNX: &[u8] = include_bytes!("../assets/silero_vad.onnx");
+
+/// whisper 模型路径：`$XDG_CACHE_HOME/uestc-df-rs/models/ggml-small.bin`
+/// （缺省 `~/.cache/...`）。M4 会加自动下载，现在缺失则报错退出。
+pub fn model_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("无 HOME")).join(".cache"));
+    base.join("uestc-df-rs/models/ggml-small.bin")
+}
+
+/// 启动听觉线程，转写文本经 tx 发出（生产者，绝不在此线程做 LLM 调用）。
+pub fn spawn(tx: tokio::sync::mpsc::Sender<String>) {
+    std::thread::Builder::new()
+        .name("listen".into())
+        .spawn(move || audio_loop(tx))
+        .expect("听觉线程启动失败");
+}
+
+/// M1 控制台验证：直接打印转写文本。
+pub fn run_console() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(20);
+    spawn(tx);
+    println!("听觉已启动，对着麦克风说话…（Ctrl+C 退出）");
+    loop {
+        match rx.blocking_recv() {
+            Some(text) => println!("转写：{text}"),
+            None => return,
+        }
+    }
+}
+
+// ---------------- silero VAD ----------------
+
+struct SileroVad {
+    session: ort::session::Session,
+    state: Vec<f32>,   // (2,1,128)
+    context: Vec<f32>, // (1,64)
+}
+
+impl SileroVad {
+    fn new() -> ort::Result<Self> {
+        let session = ort::session::Session::builder()?.commit_from_memory(SILERO_ONNX)?;
+        Ok(Self {
+            session,
+            state: vec![0.0; 2 * 128],
+            context: vec![0.0; VAD_CONTEXT],
+        })
+    }
+
+    fn reset(&mut self) {
+        self.state.fill(0.0);
+        self.context.fill(0.0);
+    }
+
+    /// chunk 恰好 512 个 f32 采样点，返回语音概率。
+    fn score(&mut self, chunk: &[f32]) -> ort::Result<f32> {
+        debug_assert_eq!(chunk.len(), CHUNK);
+        // 拼上下文：[context(64) | chunk(512)] → (1, 576)
+        let mut x = Vec::with_capacity(VAD_CONTEXT + CHUNK);
+        x.extend_from_slice(&self.context);
+        x.extend_from_slice(chunk);
+        let new_context = x[x.len() - VAD_CONTEXT..].to_vec();
+
+        let outputs = self.session.run(ort::inputs! {
+            "input" => ort::value::Tensor::from_array((vec![1i64, (VAD_CONTEXT + CHUNK) as i64], x))?,
+            "state" => ort::value::Tensor::from_array((vec![2i64, 1, 128], self.state.clone()))?,
+            "sr" => ort::value::Tensor::from_array((Vec::<i64>::new(), vec![SAMPLE_RATE as i64]))?,
+        })?;
+
+        let (_, prob) = outputs["output"].try_extract_tensor::<f32>()?;
+        let prob = prob[0];
+        let (_, new_state) = outputs["stateN"].try_extract_tensor::<f32>()?;
+        self.state = new_state.to_vec();
+        self.context = new_context;
+        Ok(prob)
+    }
+}
+
+// ---------------- 音频采集与分段 ----------------
+
+fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
+    // 采样队列：cpal 回调生产，本循环消费
+    let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    let (_stream, actual_rate) = start_capture(sample_tx);
+    println!("音频采集已启动（设备采样率 {actual_rate}Hz）");
+
+    let mut vad = match SileroVad::new() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("VAD 初始化失败：{e}");
+            return;
+        }
+    };
+    let model = model_path();
+    let whisper = match whisper_rs::WhisperContext::new_with_params(
+        &model,
+        whisper_rs::WhisperContextParameters::default(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("whisper 模型加载失败（{}）：{e}", model.display());
+            return;
+        }
+    };
+    let mut wstate = whisper.create_state().expect("whisper state 创建失败");
+    println!("VAD 与 whisper 就绪");
+
+    // 把回调送来的不定长采样攒成 512 的块
+    let mut pending: VecDeque<f32> = VecDeque::new();
+    let mut next_chunk = |buf: &mut [f32; CHUNK]| -> bool {
+        while pending.len() < CHUNK {
+            match sample_rx.recv() {
+                Ok(samples) => pending.extend(samples),
+                Err(_) => return false, // 采集流断开
+            }
+        }
+        for b in buf.iter_mut() {
+            *b = pending.pop_front().unwrap();
+        }
+        true
+    };
+
+    let mut chunk = [0.0f32; CHUNK];
+    loop {
+        if !next_chunk(&mut chunk) {
+            return;
+        }
+        let score = match vad.score(&chunk) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("VAD 推理失败：{e}");
+                return;
+            }
+        };
+        if score < VAD_THRESHOLD {
+            continue;
+        }
+        println!("检测到声音，开始录音…");
+        vad.reset(); // 每段录音前重置 VAD 状态
+
+        let mut voice: Vec<f32> = Vec::with_capacity(CHUNK * 64);
+        voice.extend_from_slice(&chunk);
+        let mut silence = 0;
+        while silence < MAX_SILENCE && voice.len() / CHUNK < MAX_CHUNKS {
+            if !next_chunk(&mut chunk) {
+                return;
+            }
+            let score = match vad.score(&chunk) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("VAD 推理失败：{e}");
+                    return;
+                }
+            };
+            if score < VAD_THRESHOLD {
+                silence += 1;
+            } else {
+                silence = 0;
+            }
+            voice.extend_from_slice(&chunk);
+        }
+        println!("录音结束（{} 块），正在转写…", voice.len() / CHUNK);
+
+        if let Some(text) = transcribe(&mut wstate, &voice) {
+            if tx.blocking_send(text).is_err() {
+                return; // 消费者已退出
+            }
+        }
+    }
+}
+
+fn transcribe(wstate: &mut whisper_rs::WhisperState, audio: &[f32]) -> Option<String> {
+    let mut params = whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::BeamSearch {
+        beam_size: 5,
+        patience: -1.0,
+    });
+    params.set_language(Some("zh"));
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    // 只要文本不要时间戳；避免时间戳解析失败触发温度回退重解码（很慢）
+    params.set_no_timestamps(true);
+    params.set_suppress_blank(true);
+    params.set_n_threads(8);
+
+    let start = std::time::Instant::now();
+    if let Err(e) = wstate.full(params, audio) {
+        eprintln!("whisper 转写失败：{e}");
+        return None;
+    }
+    let mut text = String::new();
+    let mut all_no_speech = true;
+    for i in 0..wstate.full_n_segments() {
+        if let Some(seg) = wstate.get_segment(i) {
+            // 噪音误触发时 whisper 会幻觉出文本，但 no_speech_prob 高（faster-whisper 阈值 0.6）
+            if seg.no_speech_probability() <= 0.6 {
+                all_no_speech = false;
+            }
+            text.push_str(&seg.to_str_lossy().unwrap_or_default());
+        }
+    }
+    println!("转写耗时 {:.1?}", start.elapsed());
+    let text = text.trim().to_string();
+    if text.is_empty() || all_no_speech {
+        if all_no_speech && !text.is_empty() {
+            println!("幻觉转写（no_speech_prob 高），丢弃：{text}");
+        }
+        None // 空转写/噪音幻觉不上报
+    } else {
+        Some(text)
+    }
+}
+
+/// 打开默认输入设备。优先 16kHz 单声道 f32；不支持则用设备默认配置，
+/// 回调里线性重采样到 16kHz。返回 (stream, 实际采样率)。
+fn start_capture(tx: std::sync::mpsc::Sender<Vec<f32>>) -> (cpal::Stream, u32) {
+    let host = cpal::default_host();
+    let device = host.default_input_device().expect("无可用输入设备");
+
+    let config: cpal::StreamConfig = device
+        .supported_input_configs()
+        .ok()
+        .and_then(|mut it| {
+            it.find(|c| c.channels() == 1
+                && c.min_sample_rate() <= SAMPLE_RATE
+                && c.max_sample_rate() >= SAMPLE_RATE)
+                .map(|c| c.with_sample_rate(SAMPLE_RATE).config())
+        })
+        .unwrap_or_else(|| {
+            let c = device.default_input_config().expect("读取默认输入配置失败");
+            println!("设备不支持 16kHz 单声道，用默认配置 {c:?} 再重采样");
+            c.config()
+        });
+    let actual_rate = config.sample_rate;
+
+    let ratio = actual_rate as f64 / SAMPLE_RATE as f64;
+    let stream = device
+        .build_input_stream(
+            config,
+            move |data: &[f32], _| {
+                if (ratio - 1.0).abs() < f64::EPSILON {
+                    let _ = tx.send(data.to_vec());
+                } else {
+                    let _ = tx.send(resample_linear(data, ratio));
+                }
+            },
+            |e| eprintln!("音频采集错误：{e}"),
+            None,
+        )
+        .expect("打开输入流失败");
+    stream.play().expect("启动输入流失败");
+    (stream, actual_rate)
+}
+
+/// 线性插值降采样（仅在设备不支持 16kHz 时用，whisper 对此足够鲁棒）。
+fn resample_linear(data: &[f32], ratio: f64) -> Vec<f32> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let out_len = (data.len() as f64 / ratio) as usize;
+    (0..out_len)
+        .map(|i| {
+            let pos = i as f64 * ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = data[idx];
+            let b = data.get(idx + 1).copied().unwrap_or(a);
+            a + (b - a) * frac
+        })
+        .collect()
+}
