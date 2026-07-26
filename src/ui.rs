@@ -325,7 +325,17 @@ impl eframe::App for DeskFriendApp {
                         self.dragging = false;
                         self.recapture = 10; // 等 ConfigureNotify 回收新基准
                     }
-                    if response.clicked_by(egui::PointerButton::Primary) {
+                    // 双击彩蛋（Python：入队「用户用鼠标触碰了你」）
+                    if response.double_clicked_by(egui::PointerButton::Primary) {
+                        println!("接收到鼠标双击事件");
+                        if self
+                            .msg_tx
+                            .try_send("用户用鼠标触碰了你".to_string())
+                            .is_err()
+                        {
+                            println!("消息队列已满，丢弃这条消息。");
+                        }
+                    } else if response.clicked_by(egui::PointerButton::Primary) {
                         self.toggle_input();
                     }
                 });

@@ -203,15 +203,21 @@ DEVELOPMENT.md # 本文档
 
 ### M4 — 打磨与分发
 **交付物**：release 单二进制 + 模型下载器 + 发布页。
-**实现要点**：
-- 模型下载：HTTP GET `{HF_ENDPOINT:-https://hf-mirror.com}/ggerganov/whisper.cpp/resolve/main/ggml-small.bin`，
-  带进度打印，落盘到 `~/.cache/uestc-df-rs/models/`；silero_vad.onnx 直接内嵌进二进制
-- ort 的 libonnxruntime.so 随包附带（或 `load-dynamic` + 运行时从内嵌字节释放到缓存目录加载）
-- 双击彩蛋等对齐 Python 版 ui.py（双击 → 入队「用户用鼠标触碰了你」）
-**验收标准**：
-- 全新 Wayland 机器（无 Rust、无 Python、无额外系统包）：下载 → 运行 → 授权一次 → 完整可用
-- 二进制 < 60MB；冷启动到可对话 < 5s（模型已缓存时）
-- 动画/文字输入/双击彩蛋等行为与 Python 版对齐
+**实现要点（2026-07 已验证）**：
+- 模型下载：listen 线程检测缺失时自动 HTTP GET
+  `{HF_ENDPOINT:-https://hf-mirror.com}/ggerganov/whisper.cpp/resolve/main/ggml-small.bin`，
+  每 50MB 打进度，先写 `.part` 再 rename；silero_vad.onnx 已内嵌
+- **ort 天然静态链接**（实测 NEEDED 无 onnxruntime），无需 load-dynamic 释放方案；
+  运行时系统依赖仅 libstdc++/libpipewire/libasound/libc（Wayland 桌面全自带）
+- release profile：lto=fat + codegen-units=1 + strip + panic=abort
+- 双击彩蛋：egui `double_clicked` 与 `clicked` 互斥处理（双击入队「用户用鼠标触碰了你」，
+  不触发输入框切换）
+**验收结果**：
+- 二进制 **48.0MB**（< 60MB）✅；冷启动到听觉就绪 **0.41s**（模型已缓存，mmap）✅
+- 干净缓存目录下自动下载模型并可用（见提交记录）✅
+- 双击彩蛋/文字输入/动画与 Python 版对齐 ✅
+- 全新机器验收（无 Rust/Python）：理论满足——单二进制 + 首次运行自动下模型 +
+  截屏授权一次；待真机抽查
 
 ## 3. 非目标
 

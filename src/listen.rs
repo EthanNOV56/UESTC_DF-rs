@@ -113,6 +113,12 @@ fn audio_loop(tx: tokio::sync::mpsc::Sender<String>) {
         }
     };
     let model = model_path();
+    if !model.exists() {
+        if let Err(e) = download_model(&model) {
+            eprintln!("whisper 模型下载失败：{e}");
+            return;
+        }
+    }
     let whisper = match whisper_rs::WhisperContext::new_with_params(
         &model,
         whisper_rs::WhisperContextParameters::default(),
@@ -290,4 +296,47 @@ fn resample_linear(data: &[f32], ratio: f64) -> Vec<f32> {
             a + (b - a) * frac
         })
         .collect()
+}
+
+/// 模型缺失时自动下载（HF_ENDPOINT 可换镜像，默认 hf-mirror），带进度打印。
+/// 先写 .part 临时文件再 rename，避免半截文件被当成完整模型。
+fn download_model(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+
+    let endpoint =
+        std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://hf-mirror.com".to_string());
+    let url = format!("{endpoint}/ggerganov/whisper.cpp/resolve/main/ggml-small.bin");
+    println!("本地未找到 Whisper 模型，开始下载：{url}");
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("part");
+    let mut resp = reqwest::blocking::get(&url)?.error_for_status()?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(&tmp)?;
+
+    let mut downloaded = 0u64;
+    let mut next_report = 50 * 1024 * 1024; // 每 50MB 打一次进度
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        downloaded += n as u64;
+        if downloaded >= next_report {
+            if total > 0 {
+                println!("模型下载进度：{}%", downloaded * 100 / total);
+            } else {
+                println!("模型已下载 {downloaded} 字节");
+            }
+            next_report = downloaded + 50 * 1024 * 1024;
+        }
+    }
+    file.flush()?;
+    std::fs::rename(&tmp, path)?;
+    println!("模型下载完成：{}", path.display());
+    Ok(())
 }
