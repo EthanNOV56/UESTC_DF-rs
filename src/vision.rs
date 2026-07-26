@@ -57,10 +57,6 @@ impl Vision {
         Self { fd: None, node_id: 0 }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.fd.is_some()
-    }
-
     /// 惰性初始化：portal 授权 + 打开 PipeWire remote。幂等。
     pub async fn init(&mut self) -> Result<(), VisionError> {
         if self.fd.is_some() {

@@ -17,6 +17,7 @@ use eframe::egui;
 use serde_json::Value;
 
 use crate::brain::{self, Brain};
+use crate::vision::{self, Vision};
 
 /// 贴图显示宽度（与 Python 版 scaledToWidth(150) 一致）
 const PET_WIDTH: f32 = 150.0;
@@ -51,6 +52,7 @@ pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
     let brain = Arc::new(tokio::sync::Mutex::new(
         Brain::new().expect("Brain 初始化失败（检查 config.toml）"),
     ));
+    let vision = Arc::new(tokio::sync::Mutex::new(Vision::new()));
     // 听觉/输入框 → ui 的消息通道（有界，满则丢弃）
     let (msg_tx, msg_rx) = tokio::sync::mpsc::channel::<String>(QUEUE_LIMIT);
     // 后台对话任务 → ui 的结果通道
@@ -80,7 +82,7 @@ pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             Ok(Box::new(DeskFriendApp::new(
-                cc, rt_handle, brain, msg_tx, msg_rx, resp_tx, resp_rx,
+                cc, rt_handle, brain, vision, msg_tx, msg_rx, resp_tx, resp_rx,
             )))
         }),
     )
@@ -113,6 +115,7 @@ struct DeskFriendApp {
     // 消息调度（见模块文档）
     rt: tokio::runtime::Handle,
     brain: Arc<tokio::sync::Mutex<Brain>>,
+    vision: Arc<tokio::sync::Mutex<Vision>>,
     msg_tx: tokio::sync::mpsc::Sender<String>,
     msg_rx: tokio::sync::mpsc::Receiver<String>,
     resp_tx: tokio::sync::mpsc::Sender<UiEvent>,
@@ -127,6 +130,7 @@ impl DeskFriendApp {
         cc: &eframe::CreationContext<'_>,
         rt: tokio::runtime::Handle,
         brain: Arc<tokio::sync::Mutex<Brain>>,
+        vision: Arc<tokio::sync::Mutex<Vision>>,
         msg_tx: tokio::sync::mpsc::Sender<String>,
         msg_rx: tokio::sync::mpsc::Receiver<String>,
         resp_tx: tokio::sync::mpsc::Sender<UiEvent>,
@@ -160,6 +164,7 @@ impl DeskFriendApp {
             was_focused: true,
             rt,
             brain,
+            vision,
             msg_tx,
             msg_rx,
             resp_tx,
@@ -233,9 +238,10 @@ impl eframe::App for DeskFriendApp {
             };
             self.busy = true;
             let brain = self.brain.clone();
+            let vision = self.vision.clone();
             let tx = self.resp_tx.clone();
             self.rt.spawn(async move {
-                let evt = process_message(brain, message).await;
+                let evt = process_message(brain, vision, message).await;
                 let _ = tx.send(evt).await;
             });
         }
@@ -404,7 +410,11 @@ fn install_cjk_font(ctx: &egui::Context) {
 }
 
 /// 后台对话任务：should_reply → do_response（tool calling 循环），对齐 Python ui.py。
-async fn process_message(brain: Arc<tokio::sync::Mutex<Brain>>, message: String) -> UiEvent {
+async fn process_message(
+    brain: Arc<tokio::sync::Mutex<Brain>>,
+    vision: Arc<tokio::sync::Mutex<Vision>>,
+    message: String,
+) -> UiEvent {
     println!("正在处理消息：{message}");
     let mut brain = brain.lock().await;
 
@@ -427,7 +437,7 @@ async fn process_message(brain: Arc<tokio::sync::Mutex<Brain>>, message: String)
         let tool_call = resp["tool_calls"][0].clone();
         let name = tool_call["function"]["name"].as_str().unwrap_or("");
         println!("接收到军师指令，准备运行: {name}");
-        let (result, extra_msg) = execute_tool(name).await;
+        let (result, extra_msg) = execute_tool(&vision, name).await;
 
         // tool 消息必须紧跟 assistant 的 tool_calls；截图等附加消息放其后，否则 API 返回 400
         let mut msgs = vec![brain::pack_tool_result(&tool_call, result)];
@@ -448,14 +458,36 @@ async fn process_message(brain: Arc<tokio::sync::Mutex<Brain>>, message: String)
     UiEvent::Reply(content)
 }
 
-/// 工具分发。M3 接入 vision 后替换 look_at_screen 分支。
+/// 工具分发（对齐 Python ui.py tool_executer / vision.py look_at_screen）。
 /// 返回 (工具结果文本, 附加消息如图片)。
-async fn execute_tool(name: &str) -> (String, Option<Value>) {
+async fn execute_tool(
+    vision: &Arc<tokio::sync::Mutex<Vision>>,
+    name: &str,
+) -> (String, Option<Value>) {
     match name {
-        "look_at_screen" => (
-            "眼睛还没准备好（视觉模块未接入），请稍后再让我看一次。".into(),
-            None,
-        ),
+        "look_at_screen" => {
+            let img = {
+                let mut v = vision.lock().await;
+                vision::grab_screenshot(&mut v).await
+            };
+            let Some(img) = img else {
+                // 后端未就绪（初始化中/等授权）：提示文本，不阻塞对话
+                return (
+                    "眼睛还没准备好（截屏后端初始化中），请稍后再让我看一次。".into(),
+                    None,
+                );
+            };
+            // 对齐 Python：缩到 224x224 再编码
+            let img = image::imageops::resize(&img, 224, 224, image::imageops::FilterType::Triangle);
+            match vision::to_data_url(&img) {
+                // 成功：图片消息由 do_response 按序插入（tool 消息之后）
+                Some(url) => (
+                    "已查看屏幕并将图片信息加入上下文了哦".into(),
+                    Some(brain::pack_image("user", url)),
+                ),
+                None => ("糟糕，我的眼睛出了点问题，看不清屏幕了。".into(), None),
+            }
+        }
         _ => (format!("未知工具：{name}"), None),
     }
 }
